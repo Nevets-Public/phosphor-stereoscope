@@ -245,6 +245,21 @@ function makeGen(fs) {
 //  louder) signal, refreshed every 1024 samples. Unpitched passages
 //  keep the last colour.
 // ════════════════════════════════════════════════════════════════════
+// How far the picture reaches: |x| and |y| that 99.95% of the drawn samples stay within (only where
+// the beam is on, when there's a Z channel). Scale illum Off fits this box to the whole window.
+function beamExtent(X, Y, Z) {
+  const n = X.length, step = Math.max(1, Math.floor(n / 400000));
+  const ax = [], ay = [];
+  for (let i = 0; i < n; i += step) {
+    if (Z && !(Z[i] > 0.5)) continue;
+    ax.push(Math.abs(X[i])); ay.push(Math.abs(Y[i]));
+  }
+  if (ax.length < 16) return [1, 1];
+  const q = (a) => { const t = Float32Array.from(a).sort(); return t[Math.min(t.length - 1, Math.floor(t.length * 0.9995))]; };
+  const lim = (v) => Math.min(1, Math.max(0.05, v || 0));
+  return [lim(q(ax)), lim(q(ay))];
+}
+
 function makeFileSource(buf, name, Z = null, S = null) {
   const L = buf.getChannelData(0), R = buf.numberOfChannels > 1 ? buf.getChannelData(1) : L;
   const len = buf.length, fs = buf.sampleRate;
@@ -297,7 +312,7 @@ function makeFileSource(buf, name, Z = null, S = null) {
       if (S) { out[4] = S[0][i]; out[5] = S[1][i]; }
       return out;
     },
-    hasZ: !!Z, hasSound: !!S,
+    hasZ: !!Z, hasSound: !!S, extent: beamExtent(L, R, Z),
     position: (lag) => (((s.n - lag) % len) + len) % len / fs,
     skip(sec) { s.n = (s.n + Math.round(sec * fs)) % len; }
   };
@@ -469,6 +484,52 @@ function readWavMeta(ab) {
   } catch {}
   return meta;
 }
+// FLAC metadata: the same hints, from the Vorbis comment block (COMMENT or DESCRIPTION, and TITLE),
+// plus the channel count and sample rate from STREAMINFO. Returns null if the file isn't FLAC.
+function readFlacMeta(ab) {
+  const v = new DataView(ab), n = ab.byteLength;
+  if (n < 8 || v.getUint32(0) !== 0x664C6143) return null;          // 'fLaC'
+  const meta = {silent: false, title: '', chans: null, zInvert: false, fmt: null, data: null, flac: true};
+  try {
+    let o = 4;
+    while (o + 4 <= n) {
+      const h = v.getUint8(o), type = h & 0x7f, size = (v.getUint8(o + 1) << 16) | (v.getUint8(o + 2) << 8) | v.getUint8(o + 3), b = o + 4;
+      if (b + size > n) break;
+      if (type === 0 && size >= 18) {                                // STREAMINFO: 20 bits rate, 3 bits channels-1
+        const rate = (v.getUint8(b + 10) << 12) | (v.getUint8(b + 11) << 4) | (v.getUint8(b + 12) >> 4);
+        meta.fmt = {ch: ((v.getUint8(b + 12) >> 1) & 7) + 1, rate};
+      } else if (type === 4) {                                       // VORBIS_COMMENT, little-endian lengths
+        const dec = new TextDecoder();
+        let p = b + 4 + v.getUint32(b, true);
+        const count = v.getUint32(p, true); p += 4;
+        for (let k = 0; k < count && p + 4 <= b + size; k++) {
+          const len = v.getUint32(p, true), txt = dec.decode(new Uint8Array(ab, p + 4, Math.min(len, b + size - p - 4))); p += 4 + len;
+          const eq = txt.indexOf('='), key = txt.slice(0, eq).toUpperCase(), val = txt.slice(eq + 1);
+          if (key === 'COMMENT' || key === 'DESCRIPTION') {
+            if (/scope:silent/i.test(val)) meta.silent = true;
+            const m = val.match(/channels\s*=\s*([a-z](?:\s*,\s*[a-z])*)/i);
+            if (m) meta.chans = m[1].toLowerCase().split(/\s*,\s*/);
+            if (/\bz\s*=\s*1\s*=\s*off/i.test(val)) meta.zInvert = true;
+          } else if (key === 'TITLE' && val) meta.title = val;
+        }
+      }
+      if (h & 0x80) break;                                           // last metadata block
+      o = b + size;
+    }
+  } catch {}
+  return meta;
+}
+
+// A multichannel FLAC decoded at its own sample rate (an offline context at that rate doesn't
+// resample), so Z keeps every one-sample blank, as when a WAV is read directly.
+async function decodeAtFileRate(ab, rate) {
+  const off = new OfflineAudioContext(1, 1, rate);
+  const b = await off.decodeAudioData(ab);
+  const chs = [];
+  for (let c = 0; c < b.numberOfChannels; c++) chs.push(b.getChannelData(c));
+  return {chs, rate: b.sampleRate};
+}
+
 // Index of a named channel in a file with ch channels, or -1.
 function chanIdx(ch, meta, name) {
   if (meta.chans) { const k = meta.chans.indexOf(name); return k >= 2 && k < ch ? k : -1; }
@@ -533,8 +594,12 @@ async function loadFile(f) {
   try {
     ensureCtx();
     const ab = await f.arrayBuffer();
-    const meta = readWavMeta(ab);                    // must come first: decoding detaches the buffer
-    const raw = meta.fmt && meta.fmt.ch > 2 ? readWavChannels(ab, meta) : null;
+    const meta = readFlacMeta(ab) || readWavMeta(ab);   // must come first: decoding detaches the buffer
+    let raw = null;
+    if (meta.fmt && meta.fmt.ch > 2) {
+      if (meta.flac) { try { raw = await decodeAtFileRate(ab.slice(0), meta.fmt.rate); } catch {} }
+      else raw = readWavChannels(ab, meta);
+    }
     let buf = null;
     if (raw) { try { buf = await toContextRate(raw); } catch {} }
     if (!buf) buf = await actx.decodeAudioData(ab);
@@ -808,15 +873,18 @@ if (!gl || !okFloat) {
     $('bI').classList.toggle('on', st.inv);
   }
 
-  let last = performance.now() / 1000, lastFull = null;
+  let last = performance.now() / 1000, lastFull = null, lastMap = 0;
   function frame() {
     const now = performance.now() / 1000, dt = Math.min(0.25, now - last); last = now;
     resize();
-    // Scale illum Off: no graticule to frame, so the tube face runs edge to edge and the trace
-    // fills the shorter side of the window instead of the 10 x 8 division box
+    // Scale illum Off: no graticule to frame, so the tube face runs edge to edge and the picture is
+    // fitted to the whole window instead of the 10 x 8 division box, aspect kept: a wide picture (a
+    // film) fills the width, a square one (most music) the height. The file's measured reach sets the
+    // fit; the demo reaches +-1 both ways.
     const full = ILLUM[st.il][1] === 0;
     const sc = full ? Math.min(W, H) : Math.min(H, W / 1.3), spot = Math.max(1.25 * 2 / sc, 0.0042);
-    const map = full ? 0.95 : MAP;
+    const ext = (full && gen.extent) || [1, 1];
+    const map = full ? 0.95 * Math.min(W / sc / ext[0], H / sc / ext[1]) : MAP;
     const faceBox = full ? [W / sc * 1.25 + 0.1, H / sc * 1.25 + 0.1, 0] : [1.18, 0.96, 0.16];
     const pm = PERSIST[st.pe][1], off = pm === 0;
     const tau = off ? [OFF_TAU, OFF_TAU, OFF_TAU] : [0.06, 0.12 * pm, 0.6 * pm];
@@ -824,8 +892,8 @@ if (!gl || !okFloat) {
     const gain = off ? 30 * EXPOSURE / (OFF_TAU * (1 - Math.exp(-OFF_SPAN / OFF_TAU))) : 30;
 
     const di = displayIdx();
-    if (full !== lastFull) {                         // layout changed: start the phosphor fresh at the new scale
-      lastFull = full;
+    if (full !== lastFull || Math.abs(map - lastMap) > 0.01 * map) {   // new scale: start the phosphor fresh
+      lastFull = full; lastMap = map;
       gl.bindFramebuffer(gl.FRAMEBUFFER, E.f); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, E.f); gl.viewport(0, 0, W, H);
