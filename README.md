@@ -29,7 +29,7 @@ To play your own file, click **Load audio**, or drop a WAV onto the screen.
 | Phosphor | `P` | Cycle the phosphor: **Chroma** (colour follows the signal, the default), P7 blue-white with a yellow-green afterglow, P31 green, P3 amber |
 | Persist | `L` | Cycle the afterglow length, including off |
 | Scale illum | `G` | Cycle the graticule brightness; with it off, the display grows to fill the window |
-| Blank jumps | `J` | Hide the quick jumps between separate strokes, like a vector monitor's blanking |
+| Blank jumps | `J` | Hide the quick jumps between separate strokes, like a vector monitor's blanking. Shows **Z** when the file's own Z channel does it |
 | Invert | `I` | Flip both axes, like pressing INV on both scope channels |
 | Volume | | Volume slider |
 
@@ -37,6 +37,14 @@ Settings are remembered in your browser.
 
 **Picture-only files.** A WAV can carry a small `scop` chunk saying "this is for looking at, not listening to".
 The page then starts with the sound off. The test reels below use it.
+
+**Z channel (beam blanking).** A WAV can carry a third channel, Z, for the beam's brightness: 1 is full, 0 is
+off, and values between dim the trace. The page uses the third channel as Z when the file has exactly 3 channels,
+or when its comment (LIST/INFO `ICMT`) contains `channels=x,y,z`. `z=1=off` in the comment marks inverted
+polarity, as some analog scope Z inputs expect. A segment between two samples is drawn at the lower of their two Z
+values, so a single Z = 0 sample at the end of a jump blanks it. Z is never sent to the speakers. Files at other
+sample rates are fine: Z is read straight from the file, so resampling can't wash out a one-sample blank.
+With **Blank jumps** off, Z is ignored and you see the raw beam path, like a scope with nothing on its Z input.
 
 ---
 
@@ -47,7 +55,7 @@ All tracks are stereo WAV files: left = X, right = Y.
 | File | Length | What it is |
 |---|---|---|
 | `event_horizon.wav` | 3:00 | **Event Horizon.** An extended sci-fi piece: nested circles that grow, collapse and drift (see Credits). |
-| `phosphor_chords*.wav` | 2:30 each | **Phosphor Chords.** The demo song played entirely with chords, from Ignition through to Fade. The variants add the demo's arpeggios, panning, rotation and a full 360° spin. |
+| `phosphor_chords.wav` | 2:30 each | **Phosphor Chords.** The demo song played entirely with chords, from Ignition through to Fade. The variants add the demo's arpeggios, panning, rotation and a full 360° spin. |
 | `vector_arcade.wav` | 1:02 | **Vector Arcade.** An attract-mode reel of made-up vector arcade games, a tribute to the XY monitor era. Picture only. |
 | `scope_showcase.wav` | 1:47 | **Scope Showcase.** A test reel of symbols, shapes and figures. Picture only. |
 | `test_scope.wav` | 0:08 | A short test file for checking a scope or the page. |
