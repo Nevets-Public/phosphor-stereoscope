@@ -29,6 +29,7 @@ To play your own file, click **Load audio**, or drop a WAV onto the screen.
 | Phosphor | `P` | Cycle the phosphor: **Chroma** (colour follows the signal, the default), P7 blue-white with a yellow-green afterglow, P31 green, P3 amber |
 | Persist | `L` | Cycle the afterglow length, including off |
 | Scale illum | `G` | Cycle the graticule brightness; with it off, the display grows to fill the window |
+| Hear | `T` | Only for a file with a soundtrack: play the soundtrack (the default) or the beam signal itself |
 | Blank jumps | `J` | Hide the quick jumps between separate strokes, like a vector monitor's blanking. Shows **Z** when the file's own Z channel does it |
 | Invert | `I` | Flip both axes, like pressing INV on both scope channels |
 | Volume | | Volume slider |
@@ -45,6 +46,12 @@ polarity, as some analog scope Z inputs expect. A segment between two samples is
 values, so a single Z = 0 sample at the end of a jump blanks it. Z is never sent to the speakers. Files at other
 sample rates are fine: Z is read straight from the file, so resampling can't wash out a one-sample blank.
 With **Blank jumps** off, Z is ignored and you see the raw beam path, like a scope with nothing on its Z input.
+
+**Soundtrack.** A WAV can also carry a soundtrack in two more channels, named `l` and `r` in the comment's channel
+list, e.g. `channels=x,y,z,l,r` or `channels=x,y,l,r`. The beam is still drawn from X and Y (and Z), but the
+speakers play the soundtrack, so a picture made from a film can play with the film's own sound. **Hear** (`T`)
+switches the speakers back to the beam signal. Players that don't know these channels still draw the picture.
+roto2wav writes them with `--soundtrack`.
 
 ---
 

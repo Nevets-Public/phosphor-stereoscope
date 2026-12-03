@@ -81,6 +81,7 @@ input[type=range]{width:110px;accent-color:var(--acc);height:28px}
     <button id="bP">Phosphor<kbd>P</kbd></button>
     <button id="bL">Persist<kbd>L</kbd></button>
     <button id="bG">Scale illum<kbd>G</kbd></button>
+    <button id="bT" hidden title="This file carries a soundtrack. Choose whether the speakers play it or the beam signal itself.">Hear: Soundtrack<kbd>T</kbd></button>
     <button id="bJ" title="Hide the quick jumps between separate strokes, like a vector monitor's blanking. Steady fast drawing is kept. If the file has a Z channel, it decides where the beam is off.">Blank jumps<kbd>J</kbd></button>
   </div>
 </div>
@@ -244,10 +245,10 @@ function makeGen(fs) {
 //  louder) signal, refreshed every 1024 samples. Unpitched passages
 //  keep the last colour.
 // ════════════════════════════════════════════════════════════════════
-function makeFileSource(buf, name, Z = null) {
+function makeFileSource(buf, name, Z = null, S = null) {
   const L = buf.getChannelData(0), R = buf.numberOfChannels > 1 ? buf.getChannelData(1) : L;
   const len = buf.length, fs = buf.sampleRate;
-  const s = {n: 0}, out = [0, 0, 110, NaN];       // out[3]: beam intensity Z, NaN = file has none
+  const s = {n: 0}, out = [0, 0, 110, NaN, 0, 0];  // out[3]: beam intensity Z, NaN = file has none; out[4..5]: soundtrack
   // 8x decimation keeps the window affordable while reaching 16 Hz (sub-bass drones) up to ~1 kHz
   const D = 8, fsd = fs / D, HOP = 1024;
   const maxLag = Math.ceil(fsd / 16), WIN = 2 * maxLag + 16;
@@ -293,9 +294,10 @@ function makeFileSource(buf, name, Z = null) {
       if (++hop >= HOP) { hop = 0; estimate(); }
       out[0] = Math.max(-1, Math.min(1, x)); out[1] = Math.max(-1, Math.min(1, y)); out[2] = f0;
       if (Z) out[3] = Z[i];
+      if (S) { out[4] = S[0][i]; out[5] = S[1][i]; }
       return out;
     },
-    hasZ: !!Z,
+    hasZ: !!Z, hasSound: !!S,
     position: (lag) => (((s.n - lag) % len) + len) % len / fs,
     skip(sec) { s.n = (s.n + Math.round(sec * fs)) % len; }
   };
@@ -307,6 +309,7 @@ const ringX = new Float32Array(RING), ringY = new Float32Array(RING), ringH = ne
 const ringZ = new Float32Array(RING).fill(NaN);      // beam intensity from a Z channel; NaN = none, use the jump heuristic
 let genIdx = 1, drawIdx = 1;                 // ring sample counters (index 0 is the start point)
 let mode = 'silent', silentBase = 0, silentT0 = performance.now() / 1000, paused = false;
+let hearBeam = false;                        // a file with a soundtrack: true plays the beam signal instead
 let actx = null, node = null, gainNode = null, cbIdx = 0, cbTime = 0, haveCb = false;
 const $ = id => document.getElementById(id);
 
@@ -315,7 +318,7 @@ function produce(n, L, R, vol) {
     const o = gen.next(), k = genIdx & MASK;
     const oct = Math.log2(o[2] / 27.5);         // one octave once round the colour wheel, A = 0
     ringX[k] = o[0]; ringY[k] = o[1]; ringH[k] = oct - Math.floor(oct); ringZ[k] = o.length > 3 ? o[3] : NaN; genIdx++;
-    if (L) { L[i] = o[0] * vol; R[i] = o[1] * vol; }
+    if (L) { const a = gen.hasSound && !hearBeam ? 4 : 0; L[i] = o[a] * vol; R[i] = o[a + 1] * vol; }
   }
 }
 
@@ -403,6 +406,8 @@ function showSource() {
   $('lCh').textContent = file ? 'Time' : 'Chord';
   if (file) { $('rSec').textContent = gen.name; $('rSec').title = gen.name; }
   $('bD').hidden = !file;
+  $('bT').hidden = !gen.hasSound;
+  hearLabel();
   $('bN').firstChild.textContent = file ? 'Skip 10 s' : 'Next part';
   blankLabel();
 }
@@ -416,17 +421,20 @@ function pickFile() {
 //   a custom 'scop' chunk holding JSON such as {"sound": "off"}, or
 //   'scope:silent' anywhere in its LIST/INFO comment (ICMT).
 // The INFO title (INAM), if present, is shown in place of the file name.
-// Z channel (beam intensity, 0 = off, 1 = full): the third channel is used as Z when the file has
-// exactly 3 channels, or says so with 'channels=x,y,z' in its comment (or "channels": "x,y,z" in
-// 'scop'). 'z=1=off' (or "z": "1=off") marks inverted polarity, as some analog Z inputs expect.
+// Channels: the comment can name them, e.g. 'channels=x,y,z,l,r' (or "channels": "x,y,z,l,r" in
+// 'scop'). x and y are always the first two. z (beam intensity, 0 = off, 1 = full) blanks the beam;
+// without a list, a file with exactly 3 channels has Z third. l and r are a soundtrack, played
+// through the speakers in place of the beam signal (T switches). 'z=1=off' (or "z": "1=off")
+// marks inverted Z polarity, as some analog Z inputs expect.
 function readWavMeta(ab) {
-  const meta = {silent: false, title: '', xyz: false, zInvert: false, fmt: null, data: null};
+  const meta = {silent: false, title: '', chans: null, zInvert: false, fmt: null, data: null};
   try {
     const v = new DataView(ab), n = ab.byteLength;
     const tag = (o) => String.fromCharCode(v.getUint8(o), v.getUint8(o + 1), v.getUint8(o + 2), v.getUint8(o + 3));
     const str = (o, len) => new TextDecoder().decode(new Uint8Array(ab, o, len)).replace(/\0+$/, '').trim();
     const zFlags = (s) => {
-      if (/channels\s*=\s*x\s*,\s*y\s*,\s*z/i.test(s)) meta.xyz = true;
+      const m = s.match(/channels\s*=\s*([a-z](?:\s*,\s*[a-z])*)/i);
+      if (m) meta.chans = m[1].toLowerCase().split(/\s*,\s*/);
       if (/\bz\s*=\s*1\s*=\s*off/i.test(s)) meta.zInvert = true;
     };
     if (n < 12 || tag(0) !== 'RIFF' || tag(8) !== 'WAVE') return meta;
@@ -444,7 +452,7 @@ function readWavMeta(ab) {
         try {
           const j = JSON.parse(str(body, size));
           if (String(j.sound).toLowerCase() === 'off') meta.silent = true;
-          zFlags('channels=' + (j.channels || '') + ' z=' + (j.z || ''));
+          zFlags('channels=' + [].concat(j.channels || []).join(',') + ' z=' + (j.z || ''));
         } catch {}
       } else if (id === 'LIST' && size >= 4 && tag(body) === 'INFO') {
         let p = body + 4;
@@ -461,13 +469,19 @@ function readWavMeta(ab) {
   } catch {}
   return meta;
 }
-const wantsZ = (ch, meta) => ch === 3 || (meta.xyz && ch >= 3);
+// Index of a named channel in a file with ch channels, or -1.
+function chanIdx(ch, meta, name) {
+  if (meta.chans) { const k = meta.chans.indexOf(name); return k >= 2 && k < ch ? k : -1; }
+  return name === 'z' && ch === 3 ? 2 : -1;
+}
 
-// Channel 3 straight from the WAV bytes, at the file's own rate. Must run before decoding, which
-// detaches the buffer. Returns null if the file has no Z or a sample format this doesn't read.
-function readWavZ(ab, meta) {
+// Every channel straight from the WAV bytes, at the file's own rate. Used for files with more than
+// two channels: browsers disagree on those (Firefox decodes a 5-channel WAV one sample out of step,
+// so each channel gets its neighbour's data), and Z must not be resampled anyway. Must run before
+// decoding, which detaches the buffer. Returns null for a sample format this doesn't read.
+function readWavChannels(ab, meta) {
   const f = meta.fmt, d = meta.data;
-  if (!f || !d || !wantsZ(f.ch, meta) || !f.align) return null;
+  if (!f || !d || !f.align || !f.ch) return null;
   const B = f.bits >> 3, frames = Math.floor(d.size / f.align), v = new DataView(ab);
   let rd = null;
   if (f.format === 3 && B === 4) rd = (o) => v.getFloat32(o, true);
@@ -476,10 +490,27 @@ function readWavZ(ab, meta) {
   else if (f.format === 1 && B === 2) rd = (o) => v.getInt16(o, true) / 32768;
   else if (f.format === 1 && B === 3) rd = (o) => ((v.getUint8(o + 2) << 24 | v.getUint8(o + 1) << 16 | v.getUint8(o) << 8) >> 8) / 8388608;
   else if (f.format === 1 && B === 4) rd = (o) => v.getInt32(o, true) / 2147483648;
-  if (!rd || !frames) return null;
-  const z = new Float32Array(frames);
-  for (let k = 0, o = d.off + 2 * B; k < frames; k++, o += f.align) z[k] = rd(o);
-  return {data: z, rate: f.rate};
+  if (!rd || !frames || f.align < f.ch * B) return null;
+  const chs = [];
+  for (let c = 0; c < f.ch; c++) {
+    const a = new Float32Array(frames);
+    for (let k = 0, o = d.off + c * B; k < frames; k++, o += f.align) a[k] = rd(o);
+    chs.push(a);
+  }
+  return {chs, rate: f.rate};
+}
+
+// Raw channels as a buffer at the audio context's rate. Same rate: used as they are. Otherwise the
+// browser resamples them offline, with as many output channels as inputs, so nothing is mixed.
+async function toContextRate(raw) {
+  const n = raw.chs.length, len = raw.chs[0].length, fs = actx.sampleRate;
+  if (raw.rate === fs) return {numberOfChannels: n, length: len, sampleRate: fs, getChannelData: (c) => raw.chs[c]};
+  const off = new OfflineAudioContext(n, Math.max(1, Math.round(len * fs / raw.rate)), fs);
+  const b = off.createBuffer(n, len, raw.rate);
+  raw.chs.forEach((a, c) => b.copyToChannel(a, c));
+  const src = off.createBufferSource();
+  src.buffer = b; src.connect(off.destination); src.start();
+  return off.startRendering();
 }
 
 // Z at the decoded buffer's rate. The decoder resamples files to the context rate, which would
@@ -503,16 +534,22 @@ async function loadFile(f) {
     ensureCtx();
     const ab = await f.arrayBuffer();
     const meta = readWavMeta(ab);                    // must come first: decoding detaches the buffer
-    const zRaw = readWavZ(ab, meta);
-    const buf = await actx.decodeAudioData(ab);
+    const raw = meta.fmt && meta.fmt.ch > 2 ? readWavChannels(ab, meta) : null;
+    let buf = null;
+    if (raw) { try { buf = await toContextRate(raw); } catch {} }
+    if (!buf) buf = await actx.decodeAudioData(ab);
+    const ch = buf.numberOfChannels, zi = chanIdx(ch, meta, 'z');
     let Z = null;
-    if (zRaw) Z = fitZ(zRaw.data, zRaw.rate, buf.length, buf.sampleRate, meta.zInvert);
-    else if (wantsZ(buf.numberOfChannels, meta))      // not a WAV the reader handles (e.g. FLAC): use the decoded channel
-      Z = fitZ(buf.getChannelData(2), buf.sampleRate, buf.length, buf.sampleRate, meta.zInvert);
-    gen = makeFileSource(buf, meta.title || f.name, Z);
+    if (raw && zi >= 0) Z = fitZ(raw.chs[zi], raw.rate, buf.length, buf.sampleRate, meta.zInvert);
+    else if (zi >= 0)                                 // not a WAV the reader handles (e.g. FLAC): use the decoded channel
+      Z = fitZ(buf.getChannelData(zi), buf.sampleRate, buf.length, buf.sampleRate, meta.zInvert);
+    const li = chanIdx(ch, meta, 'l'), ri = chanIdx(ch, meta, 'r');
+    const S = li >= 0 && ri >= 0 ? [buf.getChannelData(li), buf.getChannelData(ri)] : null;
+    gen = makeFileSource(buf, meta.title || f.name, Z, S);
     setPaused(false);
     showSource();
-    const zNote = Z ? ' Its Z channel blanks the beam (J turns that off).' : '';
+    const zNote = (Z ? ' Its Z channel blanks the beam (J turns that off).' : '')
+                + (S ? (hearBeam ? ' It has a soundtrack: press T to hear it.' : ' You hear its soundtrack (T plays the beam signal).') : '');
     if (meta.silent) {                                // picture only, as the file asks; S still turns sound on
       if (mode === 'audio') soundOff();
       $('power').classList.add('gone');
@@ -579,6 +616,10 @@ const PERSIST = [['Off', 0], ['Short', 0.5], ['Normal', 1], ['Long', 3]];
 const OFF_SPAN = 0.04, OFF_TAU = 0.025, EXPOSURE = 0.75 * 0.12 + 0.25 * 0.6;   // Normal's effective glow time, s
 const ILLUM = [['Off', 0], ['Dim', 0.1], ['Mid', 0.2], ['Bright', 0.32]];
 const st = {ph: 3, pe: 2, il: 1, inv: false, blank: true};          // Chroma by default
+function hearLabel() {
+  $('bT').firstChild.textContent = 'Hear: ' + (hearBeam ? 'Beam' : 'Soundtrack');
+  $('bT').classList.toggle('on', !hearBeam);
+}
 function blankLabel() {                       // "Z" when the playing file's own Z channel does the blanking
   $('bJ').firstChild.textContent = 'Blank jumps: ' + (st.blank ? (gen.hasZ ? 'Z' : 'On') : 'Off');
   $('bJ').classList.toggle('on', st.blank);
@@ -888,6 +929,8 @@ if (!gl || !okFloat) {
   $('bL').onclick = () => cyc('pe', PERSIST.length);
   $('bG').onclick = () => cyc('il', 4);
   const toggleBlank = () => { st.blank = !st.blank; apply(); };
+  const toggleHear = () => { if (gen.hasSound) { hearBeam = !hearBeam; hearLabel(); } };
+  $('bT').onclick = toggleHear;
   $('bJ').onclick = toggleBlank;
   const flip = () => { st.inv = !st.inv; apply(); };
   $('bI').onclick = flip;
@@ -906,6 +949,7 @@ if (!gl || !okFloat) {
     else if (k === 'l') cyc('pe', PERSIST.length);
     else if (k === 'g') cyc('il', 4);
     else if (k === 'j') toggleBlank();
+    else if (k === 't') toggleHear();
     else if (k === 'i') flip();
   });
   addEventListener('keyup', (e) => { if (e.key === ' ') e.preventDefault(); }, true);
