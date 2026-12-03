@@ -889,7 +889,13 @@ if (!gl || !okFloat) {
     const pm = PERSIST[st.pe][1], off = pm === 0;
     const tau = off ? [OFF_TAU, OFF_TAU, OFF_TAU] : [0.06, 0.12 * pm, 0.6 * pm];
     // Off redraws a short window from scratch, so it needs more gain to match Normal's brightness
-    const gain = off ? 30 * EXPOSURE / (OFF_TAU * (1 - Math.exp(-OFF_SPAN / OFF_TAU))) : 30;
+    // Fitting the picture to the window stretches the beam's path, spreading the same energy over more
+    // pixels: scale the gain back so the trace is as bright as it is inside the graticule box
+    const zoom = (map * sc) / (MAP * Math.min(H, W / 1.3));
+    const gain = zoom * (off ? 30 * EXPOSURE / (OFF_TAU * (1 - Math.exp(-OFF_SPAN / OFF_TAU))) : 30);
+    // Short glows for half as long as Normal, so it builds half the light: lift its afterglow to match
+    // (Long keeps its extra build-up, which is the point of it)
+    const slowW = pm > 0 && pm < 1 ? 1 / pm : 1;
 
     const di = displayIdx();
     if (full !== lastFull || Math.abs(map - lastMap) > 0.01 * map) {   // new scale: start the phosphor fresh
@@ -925,7 +931,7 @@ if (!gl || !okFloat) {
       gl.uniform2f(P.beam.u.uFlip, st.inv ? -1 : 1, st.inv ? -1 : 1);      // both channels inverted
       gl.uniform1f(P.beam.u.uDt, 1 / FS); gl.uniform1f(P.beam.u.uGain, gain);
       gl.uniform3f(P.beam.u.uTau, tau[0], tau[1], tau[2]);
-      gl.uniform3f(P.beam.u.uChW, off ? 0.25 : 1, 1, 1);           // keep the hot-flash share as in Normal
+      gl.uniform3f(P.beam.u.uChW, off ? 0.25 : 1, slowW, slowW);   // keep the hot-flash share as in Normal
       gl.uniform1f(P.beam.u.uChroma, PHOS[st.ph].chroma ? 1 : 0);
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
     }
